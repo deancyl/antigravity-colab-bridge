@@ -1,0 +1,15 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime secrets, tokens, state & outputs
+config/config.json
+config/oauth_config.json
+config/*.txt
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
