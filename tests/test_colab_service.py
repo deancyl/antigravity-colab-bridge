@@ -602,6 +602,69 @@ class ColabServiceTests(unittest.TestCase):
         finally:
             self.svc._client_factory = orig_factory
 
+    def test_pending_assign_persisted_on_timeout_and_reconciled_by_watchdog(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from colab_cli.client import Accelerator, Variant
+
+        orig_factory = self.svc._client_factory
+        remote_list = []
+        unassigned_list = []
+
+        class CrashAfterRemoteAssignClient:
+            def __init__(self, account):
+                self.account = account
+
+            def assign(self, notebook_hash, variant=Variant.DEFAULT, accelerator=Accelerator.NONE, shape=None):
+                ep = "ep-orphan-pro-1"
+                proxy = SimpleNamespace(
+                    token="tok-orphan",
+                    url="https://orphan.colab.test",
+                    expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1),
+                )
+                remote_list.append(
+                    SimpleNamespace(
+                        endpoint=ep,
+                        accelerator=accelerator,
+                        variant=variant,
+                        machine_shape=0,
+                        runtime_proxy_info=proxy,
+                    )
+                )
+                raise TimeoutError("simulated proxy drop after remote assign")
+
+            def list_assignments(self):
+                return list(remote_list)
+
+            def unassign(self, endpoint):
+                unassigned_list.append((self.account, endpoint))
+                remote_list[:] = [a for a in remote_list if a.endpoint != endpoint]
+
+        self.svc._client_factory = lambda acc: CrashAfterRemoteAssignClient(acc)
+        try:
+            with self.assertRaises(Exception):
+                self.svc.create_runtime(
+                    account="pro_acc",
+                    session_name="orphan-l4",
+                    gpu="L4",
+                    probe_eligibility=False,
+                    adopt_existing=False,
+                )
+            pending = self.repo.list_pending_assigns("pro_acc")
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0].session_name, "orphan-l4")
+
+            old_iso = (datetime.now(timezone.utc) - timedelta(seconds=self.config.pro_idle_ttl_sec + 60)).isoformat()
+            pending[0].created_at = old_iso
+            self.repo.upsert_pending_assign(pending[0])
+
+            reaped = self.svc.reap_idle_pro_sessions()
+            self.assertTrue(any(ep == "ep-orphan-pro-1" for _, ep in unassigned_list))
+            self.assertEqual(self.repo.list_pending_assigns("pro_acc"), [])
+            self.assertGreaterEqual(len(reaped), 1)
+        finally:
+            self.svc._client_factory = orig_factory
+
 
 if __name__ == "__main__":
     unittest.main()
